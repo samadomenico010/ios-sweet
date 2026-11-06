@@ -1,5 +1,32 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
+## >>> QEMU SESSION 2026-11-06 (opencode, ~/Projects/qemu-ios) <<<
+
+Sandboxed QEMU bring-up of iOS 16 (XNU xnu-8796 + iPhone10,3 16.7.16 20H392 userland)
+under QEMU virt (TCG, not KVM — see below). Base repo cloned at ./ios-sweet
+(commit 45263be). Sandbox files: AGENTS.md WORKLOG.md plan.md docs/status.md
+scripts/boot-kernel-test.sh scripts/mk-qemu-adt.sh.
+
+HOST (recon, M0): Debian GNU/Linux 13 trixie, x86_64, 12 cores.
+GPU: Intel UHD 730 (8086:4692 iGPU, 00:02.0) + AMD Radeon Navi 23 RX 6650 XT
+(1002:73ef dGPU, 03:00.0). Vulkan 1.4.309 (vulkaninfo OK). /dev/kvm present but
+**unusable for ARM64 guest on x86_64** → CPU path = QEMU TCG (multi-threaded);
+domy is in video(44)+render(992) groups (/dev/dri accessible), NOT in kvm.
+Distro QEMU 10.0.13: has virtio-gpu-pci/virtio-gpu-gl-pci, NO virtio-gpu-rutabaga.
+~51G free on / (94% used).
+
+BLOCKERS (honest, recorded in WORKLOG.md + docs/status.md):
+- No sudo password → cannot apt-install apfs-fuse, hfsprogs, llvm(llvm-nm), gh.
+- gh installed at ./opt/gh (v2.62.0) but NOT authenticated; no token; no browser
+  creds → cannot `gh workflow run xnu.yml` on macOS runner.
+- Upstream GitHub Releases for dipa-studio/ios-sweet: EMPTY → no prebuilt XNU
+  kernel artifact.
+=> M2 (kernel boot), M3 (full userland), M4/M5 (GPU acceleration) are BLOCKED
+   until a kernel is obtained. M0/M1(scaffold) done.
+
+M0/M1 complete: AGENTS.md, WORKLOG.md, plan.md, docs/status.md (capability matrix),
+boot-kernel-test.sh, mk-qemu-adt.sh. qemu-sweet.py --check-env OK with distro QEMU.
+
 ## Agent handoff / active work (2026-10-15, latest)
 
 ### >>> UPDATE 2026-10-18 (read first, then the 10-17 handoff below) <<<
