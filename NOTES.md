@@ -21,8 +21,13 @@ BLOCKERS (honest, recorded in WORKLOG.md + docs/status.md):
   creds → cannot `gh workflow run xnu.yml` on macOS runner.
 - Upstream GitHub Releases for dipa-studio/ios-sweet: EMPTY → no prebuilt XNU
   kernel artifact.
-=> M2 (kernel boot), M3 (full userland), M4/M5 (GPU acceleration) are BLOCKED
-   until a kernel is obtained. M0/M1(scaffold) done.
+=> M2 (kernel boot) COMPLETE 2026-11-06 15:34: kernel.development.sweet
+   (from workflow run 39158169212) boots panic-free in QEMU virt for 40s,
+   result=no_panic_observed, fb.txt shows Skywalk self-tests + bsd_autoconf.
+   ./scripts/boot-kernel-test.sh works. ./shots/m2-kernel-boot-fb.png saved.
+   M3 (full userland) BLOCKED: mkfs.hfsplus/fsck.hfsplus/apfs-fuse not
+   available (no sudo, hfsprogs not in repos). Need to resolve before M3.
+   M4/M5 (GPU acceleration) not started.
 
 M0/M1 complete: AGENTS.md, WORKLOG.md, plan.md, docs/status.md (capability matrix),
 boot-kernel-test.sh, mk-qemu-adt.sh. qemu-sweet.py --check-env OK with distro QEMU.
