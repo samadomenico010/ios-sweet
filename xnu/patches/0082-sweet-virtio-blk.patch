@@ -1,0 +1,711 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -104,6 +104,7 @@
+  bsd/dev/random/randomdev.c		standard
+  
+  bsd/dev/memdev.c			standard
++bsd/dev/sweet_virtio_blk.c		standard
+  bsd/dev/mem.c				standard
+  bsd/dev/munge.c 			optional config_requires_u32_munging
+  bsd/dev/unix_startup.c			standard
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -766,6 +766,24 @@
+ 		}
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++//
++//	SWEET: root on virtio-blk (bsd/dev/sweet_virtio_blk.c)
++//
++	if (strcmp(rdBootVar, "virtblk0") == 0) {
++		extern int sweet_virtio_blk_rootdev(dev_t *dev);
++		OSSafeReleaseNULL(matching);
++		int vb_error = sweet_virtio_blk_rootdev(root);
++		if (vb_error) {
++			panic("IOFindBSDRoot: SWEET virtio-blk root %s unavailable: %d", rdBootVar, vb_error);
++		}
++		strlcpy(rootName, rdBootVar, rootNameSize);
++		IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
++		*oflags = 0;
++		goto iofrootx;
++	}
++#endif
++
+ //
+ //	Now check if we are trying to root on a memory device
+ //
+diff --git a/bsd/dev/sweet_virtio_blk.c b/bsd/dev/sweet_virtio_blk.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_virtio_blk.c
+@@ -0,0 +1,590 @@
++/*
++ * SWEET virtio-blk root device (read-only).
++ *
++ * Minimal virtio 1.0 over mmio block device driver for QEMU's virt board.
++ * The device is attached via `-device virtio-blk-device,drive=hd0` with
++ * `-drive file=...,if=none,id=hd0`. Its MMIO base is published in the
++ * Apple Device Tree at /arm-io/virtio-blk (reg property).
++ *
++ * Implements a single polled virtqueue for block reads, exposes a BSD
++ * block device virtblk0, and parses a GPT partition named "userdata" (or
++ * the value of boot-arg virtblkroot=). Root on it with rd=virtblk0.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/buf.h>
++#include <sys/conf.h>
++#include <sys/disk.h>
++#include <sys/errno.h>
++#include <sys/proc.h>
++#include <sys/uio.h>
++#include <miscfs/devfs/devfs.h>
++#include <kern/locks.h>
++#include <kern/clock.h>
++#include <machine/machine_routines.h>
++#include <arm/caches_internal.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++#include <libkern/libkern.h>
++
++extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
++
++/* Virtio 1.0 mmio register offsets */
++#define VIRTIO_MMIO_MAGICVALUE          0x00
++#define VIRTIO_MMIO_VERSION             0x04
++#define VIRTIO_MMIO_DEVICEID            0x08
++#define VIRTIO_MMIO_VENDORID            0x0c
++#define VIRTIO_MMIO_DEVICEFEATURES      0x10
++#define VIRTIO_MMIO_DEVICEFEATURESSEL   0x14
++#define VIRTIO_MMIO_DRIVERFEATURES      0x20
++#define VIRTIO_MMIO_DRIVERFEATURESSEL   0x24
++#define VIRTIO_MMIO_GUESTPAGE_SIZE      0x28
++#define VIRTIO_MMIO_QUEUESEL            0x30
++#define VIRTIO_MMIO_QUEUESIZE           0x34
++#define VIRTIO_MMIO_QUEUEZERO           0x38
++#define VIRTIO_MMIO_QUEUEDESC           0x40
++#define VIRTIO_MMIO_QUEUEAVAIL          0x44
++#define VIRTIO_MMIO_QUEUEUSED           0x48
++#define VIRTIO_MMIO_INTERRUPTSTATUS     0x60
++#define VIRTIO_MMIO_INTERRUPTACK        0x64
++#define VIRTIO_MMIO_STATUS              0x70
++
++/* Virtio status register bits */
++#define VIRTIO_CONFIG_STATUS_ACK            0x01
++#define VIRTIO_CONFIG_STATUS_DRIVER         0x02
++#define VIRTIO_CONFIG_STATUS_DRIVER_OK      0x04
++#define VIRTIO_CONFIG_STATUS_FEATURES_OK    0x08
++#define VIRTIO_CONFIG_STATUS_DEVICE_NEEDS_RESET 0x40
++#define VIRTIO_CONFIG_STATUS_FAILED         0x80
++
++/* Virtqueue descriptor flags */
++#define VRING_DESC_F_NEXT   0x01
++#define VRING_DESC_F_WRITE  0x02
++
++/* Virtio-blk request types */
++#define VIRTIO_BLK_T_IN         0
++#define VIRTIO_BLK_T_OUT        1
++#define VIRTIO_BLK_S_OK         0
++#define VIRTIO_BLK_S_IOERR      1
++#define VIRTIO_BLK_S_UNSUPP     2
++
++/* Virtio-blk config offset */
++#define VIRTIO_BLK_CONFIG_CAPACITY  0   /* u64, sectors of 512 bytes */
++
++#define VIRTBLK_SECTOR    512u
++#define VIRTQUEUE_NUM     8             /* number of virtqueue entries */
++#define DMA_SIZE          (1u << 20)    /* 1 MiB contiguous DMA region */
++
++struct vring_desc {
++	uint64_t addr;
++	uint32_t len;
++	uint16_t flags;
++	uint16_t next;
++};
++
++struct vring_avail {
++	uint16_t flags;
++	uint16_t idx;
++	uint16_t ring[VIRTQUEUE_NUM];
++	uint16_t used_event;
++};
++
++struct vring_used {
++	uint16_t flags;
++	uint16_t idx;
++	struct {
++		uint32_t id;
++		uint32_t len;
++	} ring[VIRTQUEUE_NUM];
++	uint16_t avail_event;
++};
++
++struct virtio_blk_config {
++	uint64_t capacity;          /* sectors */
++	uint32_t size_max;
++	uint32_t seg_max;
++	struct {
++		uint16_t cylinders, heads, sectors;
++	} geometry;
++	uint32_t blk_size;
++	uint8_t physical_block_exp;
++	uint8_t io_opt;
++	uint8_t reserved[2];
++	uint32_t write_back;
++	uint8_t unused0[4];
++	uint32_t max_discard_sectors;
++	uint32_t max_discard_seg;
++	uint32_t discard_sector_alignment;
++	uint8_t reserved2[2];
++	uint32_t max_write_zeroes_sectors;
++	uint32_t max_write_zeroes_seg;
++	uint8_t write_zeroes_may_unmap;
++	uint8_t reserved3[3];
++} __attribute__((packed));
++
++struct virtio_blk_req {
++	uint32_t type;
++	uint32_t reserved;
++	uint64_t sector;
++	uint8_t data[];
++} __attribute__((packed));
++
++static struct {
++	vm_offset_t regs;
++	vm_offset_t dma;
++	uint64_t dma_pa;
++	uint32_t queue_size;
++	vm_offset_t desc, avail, used;
++	uint16_t avail_idx;
++	uint16_t used_idx;
++	uint16_t next_desc;
++	uint64_t capacity;          /* total sectors */
++	uint32_t secsize;           /* logical sector size for BSD layer */
++	uint64_t first_block, nblocks;  /* partition, in logical blocks */
++	int bmajor, cmajor;
++	dev_t bdev;
++	bool ready;
++} vb;
++
++static LCK_GRP_DECLARE(sweet_virtio_blk_grp, "sweet_virtio_blk");
++static LCK_MTX_DECLARE(sweet_virtio_blk_lock, &sweet_virtio_blk_grp);
++
++static inline uint32_t
++vb_rd(uint32_t off)
++{
++	return *(volatile uint32_t *)(vb.regs + off);
++}
++
++static inline void
++vb_wr(uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(vb.regs + off) = v;
++}
++
++static void
++vb_dma_sync(uint32_t off, uint32_t len)
++{
++	flush_dcache64((addr64_t)(vb.dma_pa + off), len, TRUE);
++}
++
++/* Virtio device initialization */
++static int
++vb_init_device(void)
++{
++	/* Reset */
++	vb_wr(VIRTIO_MMIO_STATUS, 0);
++	__builtin_arm_dsb(0xf);
++
++	/* ACK */
++	vb_wr(VIRTIO_MMIO_STATUS, VIRTIO_CONFIG_STATUS_ACK);
++	__builtin_arm_dsb(0xf);
++
++	/* DRIVER */
++	vb_wr(VIRTIO_MMIO_STATUS, VIRTIO_CONFIG_STATUS_ACK | VIRTIO_CONFIG_STATUS_DRIVER);
++	__builtin_arm_dsb(0xf);
++
++	/* Check magic and version */
++	if (vb_rd(VIRTIO_MMIO_MAGICVALUE) != 0x74727676 ||  /* "virt" */
++	    vb_rd(VIRTIO_MMIO_VERSION) != 2) {
++		printf("SWEET VIRTIO-BLK: bad magic 0x%x version 0x%x\n",
++		    vb_rd(VIRTIO_MMIO_MAGICVALUE), vb_rd(VIRTIO_MMIO_VERSION));
++		return ENXIO;
++	}
++
++	/* Device ID should be 2 (block) */
++	if (vb_rd(VIRTIO_MMIO_DEVICEID) != 2) {
++		printf("SWEET VIRTIO-BLK: device id %u, expected 2\n",
++		    vb_rd(VIRTIO_MMIO_DEVICEID));
++		return ENXIO;
++	}
++
++	/* Negotiate features: we don't need any */
++	vb_wr(VIRTIO_MMIO_DRIVERFEATURESSEL, 0);
++	vb_wr(VIRTIO_MMIO_DRIVERFEATURES, 0);
++
++	/* Set page size */
++	vb_wr(VIRTIO_MMIO_GUESTPAGE_SIZE, 0x1000);
++
++	/* Select queue 0 */
++	vb_wr(VIRTIO_MMIO_QUEUESEL, 0);
++	vb.queue_size = vb_rd(VIRTIO_MMIO_QUEUESIZE);
++	if (vb.queue_size == 0) {
++		printf("SWEET VIRTIO-BLK: queue size 0\n");
++		return ENXIO;
++	}
++	if (vb.queue_size > VIRTQUEUE_NUM) {
++		vb.queue_size = VIRTQUEUE_NUM;
++	}
++
++	/* Set up virtqueue addresses */
++	vb.desc = vb.dma + 0x0000;
++	vb.avail = vb.dma + 0x1000;
++	vb.used = vb.dma + 0x2000;
++
++	vb_wr(VIRTIO_MMIO_QUEUEDESC, (uint32_t)(vb.dma_pa + 0x0000));
++	vb_wr(VIRTIO_MMIO_QUEUEDESC + 4, (uint32_t)((vb.dma_pa + 0x0000) >> 32));
++	vb_wr(VIRTIO_MMIO_QUEUEAVAIL, (uint32_t)(vb.dma_pa + 0x1000));
++	vb_wr(VIRTIO_MMIO_QUEUEAVAIL + 4, (uint32_t)((vb.dma_pa + 0x1000) >> 32));
++	vb_wr(VIRTIO_MMIO_QUEUEUSED, (uint32_t)(vb.dma_pa + 0x2000));
++	vb_wr(VIRTIO_MMIO_QUEUEUSED + 4, (uint32_t)((vb.dma_pa + 0x2000) >> 32));
++
++	/* Mark queue ready */
++	vb_wr(VIRTIO_MMIO_QUEUEZERO, 1);
++	__builtin_arm_dsb(0xf);
++
++	/* Verify queue was accepted */
++	if (!(vb_rd(VIRTIO_MMIO_QUEUEZERO) & 1)) {
++		printf("SWEET VIRTIO-BLK: queue not accepted\n");
++		return EIO;
++	}
++
++	/* DRIVER_OK */
++	vb_wr(VIRTIO_MMIO_STATUS,
++	    VIRTIO_CONFIG_STATUS_ACK | VIRTIO_CONFIG_STATUS_DRIVER |
++	    VIRTIO_CONFIG_STATUS_DRIVER_OK | VIRTIO_CONFIG_STATUS_FEATURES_OK);
++	__builtin_arm_dsb(0xf);
++
++	vb.ready = true;
++	return 0;
++}
++
++/* Allocate a descriptor chain for a read request.
++ * Returns descriptor index, or -1 on failure. */
++static int
++vb_alloc_desc(uint64_t data_addr, uint32_t data_len, uint64_t sector,
++              bool is_write, uint16_t *head_out)
++{
++	struct vring_desc *desc = (struct vring_desc *)(vb.dma + 0x0000);
++	struct virtio_blk_req *req;
++	uint16_t head, req_desc, data_desc, status_desc;
++
++	if (vb.next_desc + 3 > vb.queue_size) {
++		return -1;
++	}
++
++	head = vb.next_desc;
++	req_desc = vb.next_desc++;
++	data_desc = vb.next_desc++;
++	status_desc = vb.next_desc++;
++
++	req = (struct virtio_blk_req *)(vb.dma + 0x3000 + head * 512);
++	req->type = is_write ? VIRTIO_BLK_T_OUT : VIRTIO_BLK_T_IN;
++	req->reserved = 0;
++	req->sector = sector;
++
++	/* Descriptor 0: request header (read-only for device) */
++	desc[req_desc].addr = vb.dma_pa + 0x3000 + head * 512;
++	desc[req_desc].len = sizeof(struct virtio_blk_req);
++	desc[req_desc].flags = VRING_DESC_F_NEXT;
++	desc[req_desc].next = data_desc;
++
++	/* Descriptor 1: data (write-only for device on read) */
++	desc[data_desc].addr = data_addr;
++	desc[data_desc].len = data_len;
++	desc[data_desc].flags = VRING_DESC_F_WRITE;
++
++	/* Descriptor 2: status (write-only for device) */
++	desc[status_desc].addr = vb.dma_pa + 0x4000 + head * 4;
++	desc[status_desc].len = 1;
++	desc[status_desc].flags = VRING_DESC_F_WRITE;
++
++	if (head_out) {
++		*head_out = head;
++	}
++	return 0;
++}
++
++/* Submit a request and wait for completion (polled). */
++static int
++vb_submit(uint16_t head)
++{
++	struct vring_desc *desc = (struct vring_desc *)(vb.dma + 0x0000);
++	struct vring_avail *avail = (struct vring_avail *)(vb.dma + 0x1000);
++	struct vring_used *used = (struct vring_used *)(vb.dma + 0x2000);
++	uint16_t avail_idx = vb.avail_idx & (vb.queue_size - 1);
++	uint64_t deadline;
++	uint16_t last_used;
++
++	/* Clear used ring for this head */
++	used->ring[vb.used_idx & (vb.queue_size - 1)].id = 0xffffffff;
++
++	/* Add to available ring */
++	avail->ring[avail_idx] = head;
++	__builtin_arm_dsb(0xf);
++	avail->idx = vb.avail_idx + 1;
++	__builtin_arm_dsb(0xf);
++	vb.avail_idx++;
++
++	/* Kick */
++	vb_wr(VIRTIO_MMIO_INTERRUPTACK, 0xffffffff);
++	vb_wr(VIRTIO_MMIO_QUEUEZERO, 0);  /* notify host */
++	__builtin_arm_dsb(0xf);
++
++	/* Wait for completion (polled) */
++	nanoseconds_to_absolutetime(5ull * NSEC_PER_SEC, &deadline);
++	deadline += mach_absolute_time();
++	last_used = used->idx;
++	while (last_used == vb.used_idx) {
++		if (mach_absolute_time() > deadline) {
++			printf("SWEET VIRTIO-BLK: command timed out\n");
++			return ETIMEDOUT;
++		}
++		delay(1);
++		last_used = used->idx;
++	}
++
++	/* Check status */
++	uint8_t *status = (uint8_t *)(vb.dma + 0x4000 + head * 4);
++	if (*status != VIRTIO_BLK_S_OK) {
++		printf("SWEET VIRTIO-BLK: status 0x%x\n", *status);
++		return EIO;
++	}
++
++	vb.used_idx = last_used;
++	return 0;
++}
++
++/* Read count logical blocks at lba into the bounce buffer. */
++static int
++vb_read_blocks(uint64_t lba, uint32_t count)
++{
++	uint64_t sector = lba * (vb.secsize / VIRTBLK_SECTOR);
++	uint32_t bytes = count * vb.secsize;
++	uint8_t *bounce = (uint8_t *)(vb.dma + 0x5000);
++	uint16_t head;
++	int error;
++
++	error = vb_alloc_desc(vb.dma_pa + 0x5000, bytes, sector, false, &head);
++	if (error) {
++		return ENOMEM;
++	}
++
++	vb_dma_sync(0x3000 + head * 512, sizeof(struct virtio_blk_req));
++	vb_dma_sync(0x5000, bytes);
++
++	error = vb_submit(head);
++	if (error) {
++		return error;
++	}
++
++	vb_dma_sync(0x5000, bytes);
++	return 0;
++}
++
++static int
++vb_find_partition(const char *want)
++{
++	uint8_t *b = (uint8_t *)(vb.dma + 0x5000);
++	int error = vb_read_blocks(1, 1);
++	if (error) {
++		return error;
++	}
++	if (memcmp(b, "EFI PART", 8) != 0) {
++		printf("SWEET VIRTIO-BLK: no GPT\n");
++		return ENXIO;
++	}
++	uint64_t entry_lba;
++	uint32_t nent, esz;
++	memcpy(&entry_lba, b + 72, 8);
++	memcpy(&nent, b + 80, 4);
++	memcpy(&esz, b + 84, 4);
++	if (esz != 128 || nent == 0 || nent * esz > 4096) {
++		printf("SWEET VIRTIO-BLK: unsupported GPT\n");
++		return ENXIO;
++	}
++	error = vb_read_blocks(entry_lba, (nent * esz + 4095) / 4096);
++	if (error) {
++		return error;
++	}
++	for (uint32_t i = 0; i < nent; i++) {
++		const uint8_t *e = b + i * esz;
++		char name[37];
++		unsigned c;
++		for (c = 0; c < 36; c++) {
++			uint16_t ch = (uint16_t)(e[56 + 2 * c] | e[57 + 2 * c] << 8);
++			if (ch == 0 || ch > 0x7f) {
++				break;
++			}
++			name[c] = (char)ch;
++		}
++		name[c] = 0;
++		if (strcmp(name, want) != 0) {
++			continue;
++		}
++		uint64_t first, last;
++		memcpy(&first, e + 32, 8);
++		memcpy(&last, e + 40, 8);
++		if (last < first) {
++			return ENXIO;
++		}
++		vb.first_block = first;
++		vb.nblocks = last - first + 1;
++		return 0;
++	}
++	printf("SWEET VIRTIO-BLK: no partition \"%s\"\n", want);
++	return ENOENT;
++}
++
++static int
++sweet_virtio_blk_open(__unused dev_t dev, int flags, __unused int devtype,
++                      __unused struct proc *p)
++{
++	if (!vb.ready) {
++		return ENXIO;
++	}
++	return (flags & FWRITE) ? EROFS : 0;
++}
++
++static int
++sweet_virtio_blk_close(__unused dev_t dev, __unused int flags,
++                       __unused int devtype, __unused struct proc *p)
++{
++	return 0;
++}
++
++static void
++sweet_virtio_blk_strategy(buf_t bp)
++{
++	int error = 0;
++	caddr_t vaddr = NULL;
++	uint64_t off = (uint64_t)buf_blkno(bp) * vb.secsize;
++	uint32_t count = buf_count(bp);
++	uint64_t part_bytes = vb.nblocks * vb.secsize;
++
++	buf_setresid(bp, count);
++	if (!(buf_flags(bp) & B_READ)) {
++		error = EROFS;
++		goto done;
++	}
++	if (off > part_bytes || count > part_bytes - off) {
++		error = EINVAL;
++		goto done;
++	}
++	if (count == 0) {
++		goto done;
++	}
++	if (buf_map(bp, &vaddr)) {
++		error = EIO;
++		goto done;
++	}
++
++	lck_mtx_lock(&sweet_virtio_blk_lock);
++	for (uint32_t done = 0; done < count;) {
++		uint64_t pos = off + done;
++		uint64_t lba = pos / vb.secsize;
++		uint32_t skip = (uint32_t)(pos % vb.secsize);
++		uint32_t want = MIN(count - done, 4096 - skip);
++		uint32_t blocks = (skip + want + vb.secsize - 1) / vb.secsize;
++		error = vb_read_blocks(vb.first_block + lba, blocks);
++		if (error) {
++			break;
++		}
++		memcpy(vaddr + done, (const void *)(vb.dma + 0x5000 + skip), want);
++		done += want;
++		buf_setresid(bp, count - done);
++	}
++	lck_mtx_unlock(&sweet_virtio_blk_lock);
++	buf_unmap(bp);
++
++done:
++	if (error) {
++		buf_seterror(bp, error);
++	}
++	buf_biodone(bp);
++}
++
++static int
++sweet_virtio_blk_ioctl(__unused dev_t dev, u_long cmd, caddr_t data,
++                       __unused int flag, __unused struct proc *p,
++                       int is_char)
++{
++	uint32_t *f = (uint32_t *)data;
++	uint64_t *o = (uint64_t *)data;
++
++	switch (cmd) {
++	case DKIOCGETBLOCKSIZE:
++		*f = vb.secsize;
++		return 0;
++	case DKIOCGETPHYSICALBLOCKSIZE:
++		*f = vb.secsize;
++		return 0;
++	case DKIOCGETBLOCKCOUNT:
++		*o = vb.nblocks * vb.secsize / vb.secsize;
++		return 0;
++	case DKIOCISWRITABLE:
++		*f = 0;
++		return 0;
++	case DKIOCGETMAXBLOCKCOUNTREAD:
++		*o = 4096 / vb.secsize;
++		return 0;
++	case DKIOCGETMAXSEGMENTCOUNTREAD:
++		*o = 1;
++		return 0;
++	default:
++		return ENOTTY;
++	}
++}
++
++static int
++sweet_virtio_blk_bioctl(dev_t dev, u_long cmd, caddr_t data, int flag,
++                        struct proc *p)
++{
++	return sweet_virtio_blk_ioctl(dev, cmd, data, flag, p, 0);
++}
++
++static int
++sweet_virtio_blk_cioctl(dev_t dev, u_long cmd, caddr_t data, int flag,
++                        struct proc *p)
++{
++	return sweet_virtio_blk_ioctl(dev, cmd, data, flag, p, 1);
++}
++
++static int
++sweet_virtio_blk_psize(__unused dev_t dev)
++{
++	return vb.ready ? (int)MIN(vb.nblocks * vb.secsize / vb.secsize, INT_MAX) : -1;
++}
++
++static int
++sweet_virtio_blk_read(dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	return physio(sweet_virtio_blk_strategy, NULL, dev, B_READ, minphys, uio,
++	              (int)vb.secsize);
++}
++
++static int
++sweet_virtio_blk_write(__unused dev_t dev, __unused struct uio *uio,
++                       __unused int ioflag)
++{
++	return EROFS;
++}
++
++static const struct bdevsw sweet_virtio_blk_bdevsw = {
++	.d_open     = sweet_virtio_blk_open,
++	.d_close    = sweet_virtio_blk_close,
++	.d_strategy = sweet_virtio_blk_strategy,
++	.d_ioctl    = sweet_virtio_blk_bioctl,
++	.d_dump     = eno_dump,
++	.d_psize    = sweet_virtio_blk_psize,
++	.d_type     = D_DISK,
++};
++
++static const struct cdevsw sweet_virtio_blk_cdevsw = {
++	.d_open       = sweet_virtio_blk_open,
++	.d_close      = sweet_virtio_blk_close,
++	.d_read       = sweet_virtio_blk_read,
++	.d_write      = sweet_virtio_blk_write,
++	.d_ioctl      = sweet_virtio_blk_cioctl,
++	.d_stop       = eno_stop,
++	.d_reset      = eno_reset,
++	.d_ttys       = NULL,
++	.d_select     = eno_select,
++	.d_mmap       = eno_mmap,
++	.d_strategy   = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type       = D_DISK,
++};
++
++static int
++sweet_virtio_blk_init(void)
++{
++	DTEntry node;
++	uintptr_t const *reg = NULL;
++	unsigned int size = 0;
++	char want[64] = "userdata";
++	int error;
++
++	if (SecureDTLookupEntry(NULL, "/arm-io/virtio-blk", &node) != kSuccess ||
++	    SecureDTGetProperty(node, "reg", (void const **)&reg, &size) != kSuccess ||
++	    size < 2 * sizeof(uintptr_t)) {
++		printf("SWEET VIRTIO-BLK: no /arm-io/virtio-blk node in device tree\n");
++		return ENXIO;
++	}
++	PE_parse_boot_argn("virtblkroot", want, sizeof(want));
++
++	vb.regs = ml_io_map(reg[0], reg[1]);
++	if (kmem_alloc_contig(kernel_map, &vb.dma, DMA_SIZE, PAGE_MASK, 0, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		printf("SWEET VIRTIO-BLK: no contiguous DMA memory\n");
++		return ENOMEM;
++	}
++	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)vb.dma);
++	if (!pn) {
++		return ENOMEM;
++	}
++	vb.dma_pa = ptoa_64(pn);
++	vb.secsize = DEV_BSIZE;
++
++	error = vb_init_device();
++	if (error) {
++		return error;
++	}
++	lck_mtx_lock(&sweet_virtio_blk_lock);
++	error = vb_find_partition(want);
++	lck_mtx_unlock(&sweet_virtio_blk_lock);
++	if (error) {
++		return error;
++	}
++
++	vb.bmajor = bdevsw_add(-1, &sweet_virtio_blk_bdevsw);
++	if (vb.bmajor < 0) {
++		return ENXIO;
++	}
++	vb.cmajor = cdevsw_add_with_bdev(-1, &sweet_virtio_blk_cdevsw, vb.bmajor);
++	if (vb.cmajor < 0) {
++		return ENXIO;
++	}
++	vb.bdev = makedev(vb.bmajor, 0);
++	devfs_make_node(vb.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640,
++	                "virtblk0");
++	devfs_make_node(makedev(vb.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR,
++	                0640, "rvirtblk0");
++	vb.ready = true;
++	printf("SWEET VIRTIO-BLK: \"%s\": first block 0x%llx, %llu MiB, read-only\n",
++	    want, vb.first_block, vb.nblocks * vb.secsize >> 20);
++	return 0;
++}
++
++/* Root device for rd=virtblk0 (IOFindBSDRoot). */
++int sweet_virtio_blk_rootdev(dev_t *dev);
++
++int
++sweet_virtio_blk_rootdev(dev_t *dev)
++{
++	if (!vb.ready) {
++		int error = sweet_virtio_blk_init();
++		if (error) {
++			return error;
++		}
++	}
++	*dev = vb.bdev;
++	return 0;
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */

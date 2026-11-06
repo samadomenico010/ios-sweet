@@ -165,14 +165,7 @@ def build(seed=None, qemu=False, highmem=False):
         ('virtual-timer-intid', u32(QEMU_VTIMER_INTID if qemu else VTIMER_INTID)),
         ('reg', u64(gicd - SOC_BASE, GICD_SIZE, gicr - SOC_BASE, GICR_SIZE)),
     ])
-    arm_io = node('arm-io', [
-        ph(),
-        ('device_type', cstr('sweet-io')),
-        ('compatible', cstr('sweet-io') + cstr('arm-io')),
-        ('#address-cells', u32(2)),
-        ('#size-cells', u32(2)),
-        ('ranges', u64(0, SOC_BASE, 0x100000000 - SOC_BASE)),
-    ], [gic,
+    arm_io_children = [gic,
         # No hardware: watchdogd checks IODeviceTree:/arm-io/wdt for no-pmu and
         # otherwise crashes trying to set the PMU boot stage (customer builds
         # ignore the -wdt_no_pmu boot-arg).
@@ -187,7 +180,25 @@ def build(seed=None, qemu=False, highmem=False):
             ('compatible', cstr('sweet,display')),
             ('canvas-width', u32(1125)),
             ('canvas-height', u32(2436)),
-        ])])
+        ])]
+    # QEMU virtio-blk (MMIO at 0x0c000000 on the virt board).
+    # Attached via -device virtio-blk-device,drive=hd0 with
+    # -drive file=...,if=none,id=hd0.
+    if qemu:
+        arm_io_children.append(node('virtio-blk', [
+            ph(),
+            ('device_type', cstr('virtio-blk')),
+            ('compatible', cstr('virtio,mmio') + cstr('virtio-blk')),
+            ('reg', u64(0x0c000000, 0x1000)),
+        ]))
+    arm_io = node('arm-io', [
+        ph(),
+        ('device_type', cstr('sweet-io')),
+        ('compatible', cstr('sweet-io') + cstr('arm-io')),
+        ('#address-cells', u32(2)),
+        ('#size-cells', u32(2)),
+        ('ranges', u64(0, SOC_BASE, 0x100000000 - SOC_BASE)),
+    ], arm_io_children)
 
     fbcon = node('sweet-fbcon', [
         ph(),

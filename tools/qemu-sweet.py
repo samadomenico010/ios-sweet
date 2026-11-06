@@ -227,6 +227,8 @@ def main():
     ap.add_argument('--kernel', help='matching unstripped kernel, for exact framebuffer text decoding (uses llvm-nm)')
     ap.add_argument('--fail-on-panic', action='store_true', help='exit 2 for a visible panic, 3 for incomplete/blank decoding; requires --kernel')
     ap.add_argument('--live-serial', action='store_true', help='stream serial console output to stdout in real time')
+    ap.add_argument('--extra-device', action='append', default=[], help='extra QEMU -device option (repeatable), e.g. "virtio-blk-device,drive=hd0"')
+    ap.add_argument('--extra-drive', action='append', default=[], help='extra QEMU -drive option (repeatable), e.g. "file=img,if=none,id=hd0,format=raw"')
     ap.add_argument('--check-env', action='store_true', help='check QEMU installation and dependencies without running a payload')
     a = ap.parse_args()
 
@@ -279,6 +281,10 @@ def main():
            '-device', f'loader,file={out}/ram.bin,addr={phys_base:#x},force-raw=on',
            '-device', f'loader,file={out}/stub.bin,addr={STUB_PA:#x},force-raw=on',
            '-device', f'loader,addr={STUB_PA:#x},cpu-num=0']
+    for d in a.extra_drive:
+        cmd += ['-drive', d]
+    for d in a.extra_device:
+        cmd += ['-device', d]
     if a.gdb:
         cmd += ['-S', '-gdb', 'tcp::1234']
 
