@@ -181,7 +181,7 @@ def build(seed=None, qemu=False, highmem=False):
             ('canvas-width', u32(1125)),
             ('canvas-height', u32(2436)),
         ])]
-    # QEMU virtio-blk (MMIO at 0x0c000000 on the virt board).
+    # QEMU virtio-blk (MMIO at 0x0a003e00 on the virt board).
     # Attached via -device virtio-blk-device,drive=hd0 with
     # -drive file=...,if=none,id=hd0.
     if qemu:
@@ -189,7 +189,7 @@ def build(seed=None, qemu=False, highmem=False):
             ph(),
             ('device_type', cstr('virtio-blk')),
             ('compatible', cstr('virtio,mmio') + cstr('virtio-blk')),
-            ('reg', u64(0x0c000000, 0x1000)),
+            ('reg', u64(0x0a003e00, 0x1000)),
         ]))
     arm_io = node('arm-io', [
         ph(),

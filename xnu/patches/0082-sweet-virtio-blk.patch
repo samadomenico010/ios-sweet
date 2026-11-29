@@ -1,47 +1,43 @@
-diff --git a/bsd/conf/files b/bsd/conf/files
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
 @@ -104,6 +104,7 @@
-  bsd/dev/random/randomdev.c		standard
-  
-  bsd/dev/memdev.c			standard
-+bsd/dev/sweet_virtio_blk.c		standard
-  bsd/dev/mem.c				standard
-  bsd/dev/munge.c 			optional config_requires_u32_munging
-  bsd/dev/unix_startup.c			standard
-diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+ bsd/dev/random/randomdev.c		standard
+ 
+ bsd/dev/memdev.c			standard
++bsd/dev/sweet_virtio_blk.c             standard
+ bsd/dev/sweet_ufs.c			standard
+ bsd/dev/sweet_sample.c			standard
+ bsd/dev/sweet_keys.c			standard
 --- a/iokit/bsddev/IOKitBSDInit.cpp
 +++ b/iokit/bsddev/IOKitBSDInit.cpp
-@@ -766,6 +766,24 @@
- 		}
+@@ -784,6 +784,24 @@
  	}
+ #endif
  
 +#if defined(ARM64_BOARD_CONFIG_SWEET)
 +//
 +//	SWEET: root on virtio-blk (bsd/dev/sweet_virtio_blk.c)
 +//
-+	if (strcmp(rdBootVar, "virtblk0") == 0) {
-+		extern int sweet_virtio_blk_rootdev(dev_t *dev);
-+		OSSafeReleaseNULL(matching);
-+		int vb_error = sweet_virtio_blk_rootdev(root);
-+		if (vb_error) {
-+			panic("IOFindBSDRoot: SWEET virtio-blk root %s unavailable: %d", rdBootVar, vb_error);
-+		}
-+		strlcpy(rootName, rdBootVar, rootNameSize);
-+		IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
-+		*oflags = 0;
-+		goto iofrootx;
-+	}
++    if (strcmp(rdBootVar, "virtblk0") == 0) {
++        extern int sweet_virtio_blk_rootdev(dev_t *dev);
++        OSSafeReleaseNULL(matching);
++        int vb_error = sweet_virtio_blk_rootdev(root);
++        if (vb_error) {
++            panic("IOFindBSDRoot: SWEET virtio-blk root %s unavailable: %d", rdBootVar, vb_error);
++        }
++        strlcpy(rootName, rdBootVar, rootNameSize);
++        IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
++        *oflags = 0;
++        goto iofrootx;
++    }
 +#endif
 +
  //
  //	Now check if we are trying to root on a memory device
  //
-diff --git a/bsd/dev/sweet_virtio_blk.c b/bsd/dev/sweet_virtio_blk.c
-new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_virtio_blk.c
-@@ -0,0 +1,590 @@
+@@ -0,0 +1,689 @@
 +/*
 + * SWEET virtio-blk root device (read-only).
 + *
@@ -76,25 +72,30 @@ new file mode 100644
 +
 +extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 +
-+/* Virtio 1.0 mmio register offsets */
-+#define VIRTIO_MMIO_MAGICVALUE          0x00
-+#define VIRTIO_MMIO_VERSION             0x04
-+#define VIRTIO_MMIO_DEVICEID            0x08
-+#define VIRTIO_MMIO_VENDORID            0x0c
-+#define VIRTIO_MMIO_DEVICEFEATURES      0x10
-+#define VIRTIO_MMIO_DEVICEFEATURESSEL   0x14
-+#define VIRTIO_MMIO_DRIVERFEATURES      0x20
-+#define VIRTIO_MMIO_DRIVERFEATURESSEL   0x24
-+#define VIRTIO_MMIO_GUESTPAGE_SIZE      0x28
-+#define VIRTIO_MMIO_QUEUESEL            0x30
-+#define VIRTIO_MMIO_QUEUESIZE           0x34
-+#define VIRTIO_MMIO_QUEUEZERO           0x38
-+#define VIRTIO_MMIO_QUEUEDESC           0x40
-+#define VIRTIO_MMIO_QUEUEAVAIL          0x44
-+#define VIRTIO_MMIO_QUEUEUSED           0x48
-+#define VIRTIO_MMIO_INTERRUPTSTATUS     0x60
-+#define VIRTIO_MMIO_INTERRUPTACK        0x64
-+#define VIRTIO_MMIO_STATUS              0x70
++/* Virtio 1.0 (modern) mmio register offsets */
++#define VIRTIO_MMIO_MAGICVALUE          0x000
++#define VIRTIO_MMIO_VERSION             0x004
++#define VIRTIO_MMIO_DEVICEID            0x008
++#define VIRTIO_MMIO_VENDORID            0x00c
++#define VIRTIO_MMIO_DEVICE_FEATURES     0x010
++#define VIRTIO_MMIO_DEVICE_FEATURES_SEL 0x014
++#define VIRTIO_MMIO_DRIVER_FEATURES     0x020
++#define VIRTIO_MMIO_DRIVER_FEATURES_SEL 0x024
++#define VIRTIO_MMIO_QUEUE_SEL           0x030
++#define VIRTIO_MMIO_QUEUE_NUM_MAX       0x034
++#define VIRTIO_MMIO_QUEUE_NUM           0x038  /* write-only */
++#define VIRTIO_MMIO_QUEUE_READY         0x044
++#define VIRTIO_MMIO_QUEUE_NOTIFY        0x050  /* write-only: the kick */
++#define VIRTIO_MMIO_INTERRUPT_STATUS    0x060
++#define VIRTIO_MMIO_INTERRUPT_ACK       0x064
++#define VIRTIO_MMIO_STATUS              0x070
++#define VIRTIO_MMIO_QUEUE_DESC_LOW      0x080
++#define VIRTIO_MMIO_QUEUE_DESC_HIGH     0x084
++#define VIRTIO_MMIO_QUEUE_AVAIL_LOW     0x090
++#define VIRTIO_MMIO_QUEUE_AVAIL_HIGH    0x094
++#define VIRTIO_MMIO_QUEUE_USED_LOW      0x0a0
++#define VIRTIO_MMIO_QUEUE_USED_HIGH     0x0a4
++#define VIRTIO_MMIO_GUESTPAGE_SIZE      0x028  /* legacy only; never write on modern */
 +
 +/* Virtio status register bits */
 +#define VIRTIO_CONFIG_STATUS_ACK            0x01
@@ -231,7 +232,7 @@ new file mode 100644
 +	__builtin_arm_dsb(0xf);
 +
 +	/* Check magic and version */
-+	if (vb_rd(VIRTIO_MMIO_MAGICVALUE) != 0x74727676 ||  /* "virt" */
++	if (vb_rd(VIRTIO_MMIO_MAGICVALUE) != 0x74726976 ||  /* "virt" */
 +	    vb_rd(VIRTIO_MMIO_VERSION) != 2) {
 +		printf("SWEET VIRTIO-BLK: bad magic 0x%x version 0x%x\n",
 +		    vb_rd(VIRTIO_MMIO_MAGICVALUE), vb_rd(VIRTIO_MMIO_VERSION));
@@ -245,51 +246,70 @@ new file mode 100644
 +		return ENXIO;
 +	}
 +
-+	/* Negotiate features: we don't need any */
-+	vb_wr(VIRTIO_MMIO_DRIVERFEATURESSEL, 0);
-+	vb_wr(VIRTIO_MMIO_DRIVERFEATURES, 0);
++    /*
++     * SWEET: modern (virtio 1.0) negotiation.  A version-2 device
++     * requires VIRTIO_F_VERSION_1 (feature bit 32 = word 1 bit 0) to be
++     * acknowledged and FEATURES_OK set before the queue is configured;
++     * DRIVER_OK goes last.
++     */
++    vb_wr(VIRTIO_MMIO_DEVICE_FEATURES_SEL, 1);
++    if (!(vb_rd(VIRTIO_MMIO_DEVICE_FEATURES) & 1)) {
++        printf("SWEET VIRTIO-BLK: VIRTIO_F_VERSION_1 not offered\n");
++        return ENXIO;
++    }
++    vb_wr(VIRTIO_MMIO_DRIVER_FEATURES_SEL, 1);
++    vb_wr(VIRTIO_MMIO_DRIVER_FEATURES, 1);
++    vb_wr(VIRTIO_MMIO_DRIVER_FEATURES_SEL, 0);
++    vb_wr(VIRTIO_MMIO_DRIVER_FEATURES, 0);
 +
-+	/* Set page size */
-+	vb_wr(VIRTIO_MMIO_GUESTPAGE_SIZE, 0x1000);
++    vb_wr(VIRTIO_MMIO_STATUS, VIRTIO_CONFIG_STATUS_ACK |
++        VIRTIO_CONFIG_STATUS_DRIVER | VIRTIO_CONFIG_STATUS_FEATURES_OK);
++    __builtin_arm_dsb(0xf);
++    if (!(vb_rd(VIRTIO_MMIO_STATUS) & VIRTIO_CONFIG_STATUS_FEATURES_OK)) {
++        printf("SWEET VIRTIO-BLK: FEATURES_OK not accepted\n");
++        return ENXIO;
++    }
 +
-+	/* Select queue 0 */
-+	vb_wr(VIRTIO_MMIO_QUEUESEL, 0);
-+	vb.queue_size = vb_rd(VIRTIO_MMIO_QUEUESIZE);
-+	if (vb.queue_size == 0) {
-+		printf("SWEET VIRTIO-BLK: queue size 0\n");
-+		return ENXIO;
-+	}
-+	if (vb.queue_size > VIRTQUEUE_NUM) {
-+		vb.queue_size = VIRTQUEUE_NUM;
-+	}
++    /* Select queue 0 and choose a size the device supports */
++    vb_wr(VIRTIO_MMIO_QUEUE_SEL, 0);
++    if (vb_rd(VIRTIO_MMIO_QUEUE_NUM_MAX) < VIRTQUEUE_NUM) {
++        printf("SWEET VIRTIO-BLK: QUEUE_NUM_MAX %u too small\n",
++            vb_rd(VIRTIO_MMIO_QUEUE_NUM_MAX));
++        return ENXIO;
++    }
++    vb.queue_size = VIRTQUEUE_NUM;
++    vb_wr(VIRTIO_MMIO_QUEUE_NUM, vb.queue_size);
++    __builtin_arm_dsb(0xf);
 +
-+	/* Set up virtqueue addresses */
-+	vb.desc = vb.dma + 0x0000;
-+	vb.avail = vb.dma + 0x1000;
-+	vb.used = vb.dma + 0x2000;
++    /* Set up virtqueue addresses */
++    vb.desc = vb.dma + 0x0000;
++    vb.avail = vb.dma + 0x1000;
++    vb.used = vb.dma + 0x2000;
 +
-+	vb_wr(VIRTIO_MMIO_QUEUEDESC, (uint32_t)(vb.dma_pa + 0x0000));
-+	vb_wr(VIRTIO_MMIO_QUEUEDESC + 4, (uint32_t)((vb.dma_pa + 0x0000) >> 32));
-+	vb_wr(VIRTIO_MMIO_QUEUEAVAIL, (uint32_t)(vb.dma_pa + 0x1000));
-+	vb_wr(VIRTIO_MMIO_QUEUEAVAIL + 4, (uint32_t)((vb.dma_pa + 0x1000) >> 32));
-+	vb_wr(VIRTIO_MMIO_QUEUEUSED, (uint32_t)(vb.dma_pa + 0x2000));
-+	vb_wr(VIRTIO_MMIO_QUEUEUSED + 4, (uint32_t)((vb.dma_pa + 0x2000) >> 32));
++    vb_wr(VIRTIO_MMIO_QUEUE_DESC_LOW, (uint32_t)(vb.dma_pa + 0x0000));
++    vb_wr(VIRTIO_MMIO_QUEUE_DESC_HIGH, (uint32_t)((vb.dma_pa + 0x0000) >> 32));
++    vb_wr(VIRTIO_MMIO_QUEUE_AVAIL_LOW, (uint32_t)(vb.dma_pa + 0x1000));
++    vb_wr(VIRTIO_MMIO_QUEUE_AVAIL_HIGH, (uint32_t)((vb.dma_pa + 0x1000) >> 32));
++    vb_wr(VIRTIO_MMIO_QUEUE_USED_LOW, (uint32_t)(vb.dma_pa + 0x2000));
++    vb_wr(VIRTIO_MMIO_QUEUE_USED_HIGH, (uint32_t)((vb.dma_pa + 0x2000) >> 32));
++    __builtin_arm_dsb(0xf);
 +
-+	/* Mark queue ready */
-+	vb_wr(VIRTIO_MMIO_QUEUEZERO, 1);
-+	__builtin_arm_dsb(0xf);
++    /* Mark the queue ready; QUEUE_READY is readable on modern devices */
++    vb_wr(VIRTIO_MMIO_QUEUE_READY, 1);
++    __builtin_arm_dsb(0xf);
++    if (vb_rd(VIRTIO_MMIO_QUEUE_READY) != 1) {
++        printf("SWEET VIRTIO-BLK: queue not accepted\n");
++        return EIO;
++    }
 +
-+	/* Verify queue was accepted */
-+	if (!(vb_rd(VIRTIO_MMIO_QUEUEZERO) & 1)) {
-+		printf("SWEET VIRTIO-BLK: queue not accepted\n");
-+		return EIO;
-+	}
++    /* DRIVER_OK last */
++    vb_wr(VIRTIO_MMIO_STATUS, VIRTIO_CONFIG_STATUS_ACK |
++        VIRTIO_CONFIG_STATUS_DRIVER | VIRTIO_CONFIG_STATUS_FEATURES_OK |
++        VIRTIO_CONFIG_STATUS_DRIVER_OK);
++    __builtin_arm_dsb(0xf);
 +
-+	/* DRIVER_OK */
-+	vb_wr(VIRTIO_MMIO_STATUS,
-+	    VIRTIO_CONFIG_STATUS_ACK | VIRTIO_CONFIG_STATUS_DRIVER |
-+	    VIRTIO_CONFIG_STATUS_DRIVER_OK | VIRTIO_CONFIG_STATUS_FEATURES_OK);
-+	__builtin_arm_dsb(0xf);
++    /* The BSD layer is only ever handed 512-byte blocks */
++    vb.secsize = VIRTBLK_SECTOR;
 +
 +	vb.ready = true;
 +	return 0;
@@ -345,7 +365,6 @@ new file mode 100644
 +static int
 +vb_submit(uint16_t head)
 +{
-+	struct vring_desc *desc = (struct vring_desc *)(vb.dma + 0x0000);
 +	struct vring_avail *avail = (struct vring_avail *)(vb.dma + 0x1000);
 +	struct vring_used *used = (struct vring_used *)(vb.dma + 0x2000);
 +	uint16_t avail_idx = vb.avail_idx & (vb.queue_size - 1);
@@ -353,7 +372,6 @@ new file mode 100644
 +	uint16_t last_used;
 +
 +	/* Clear used ring for this head */
-+	used->ring[vb.used_idx & (vb.queue_size - 1)].id = 0xffffffff;
 +
 +	/* Add to available ring */
 +	avail->ring[avail_idx] = head;
@@ -363,8 +381,7 @@ new file mode 100644
 +	vb.avail_idx++;
 +
 +	/* Kick */
-+	vb_wr(VIRTIO_MMIO_INTERRUPTACK, 0xffffffff);
-+	vb_wr(VIRTIO_MMIO_QUEUEZERO, 0);  /* notify host */
++	vb_wr(VIRTIO_MMIO_QUEUE_NOTIFY, 0);
 +	__builtin_arm_dsb(0xf);
 +
 +	/* Wait for completion (polled) */
@@ -410,6 +427,7 @@ new file mode 100644
 +	vb_dma_sync(0x5000, bytes);
 +
 +	error = vb_submit(head);
++	vb.next_desc = 0;  /* free the chain, even on error */
 +	if (error) {
 +		return error;
 +	}
