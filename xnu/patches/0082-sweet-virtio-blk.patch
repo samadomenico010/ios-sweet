@@ -668,7 +668,7 @@
 +	}
 +	PE_parse_boot_argn("virtblkroot", want, sizeof(want));
 +
-+	vb.regs = ml_io_map(reg[0], reg[1]);
++	{ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t length); vb.regs = ml_io_map(reg[0], reg[1]); }
 +	if (kmem_alloc_contig(kernel_map, &vb.dma, DMA_SIZE, PAGE_MASK, 0, 0,
 +	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 +		printf("SWEET VIRTIO-BLK: no contiguous DMA memory\n");
