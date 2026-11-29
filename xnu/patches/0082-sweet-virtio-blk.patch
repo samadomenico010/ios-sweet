@@ -348,7 +348,7 @@
 +	/* Descriptor 1: data (write-only for device on read) */
 +	desc[data_desc].addr = data_addr;
 +	desc[data_desc].len = data_len;
-+	desc[data_desc].flags = VRING_DESC_F_WRITE;
++	desc[data_desc].flags = VRING_DESC_F_NEXT | VRING_DESC_F_WRITE;
 +
 +	/* Descriptor 2: status (write-only for device) */
 +	desc[status_desc].addr = vb.dma_pa + 0x4000 + head * 4;
