@@ -37,7 +37,7 @@
  //
 --- /dev/null
 +++ b/bsd/dev/sweet_virtio_blk.c
-@@ -0,0 +1,690 @@
+@@ -0,0 +1,758 @@
 +/*
 + * SWEET virtio-blk root device (read-only).
 + *
@@ -348,7 +348,7 @@
 +	/* Descriptor 1: data (write-only for device on read) */
 +	desc[data_desc].addr = data_addr;
 +	desc[data_desc].len = data_len;
-+	desc[data_desc].flags = VRING_DESC_F_NEXT | VRING_DESC_F_WRITE; desc[data_desc].next = status_desc;
++	desc[data_desc].flags = VRING_DESC_F_NEXT | (is_write ? 0 : VRING_DESC_F_WRITE); desc[data_desc].next = status_desc;
 +
 +	/* Descriptor 2: status (write-only for device) */
 +	desc[status_desc].addr = vb.dma_pa + 0x4000 + head * 4;
@@ -436,6 +436,33 @@
 +	return 0;
 +}
 +
++
++/* Write count logical blocks at lba from src (bounce-buffered). */
++static int
++vb_write_blocks(uint64_t lba, uint32_t count, const uint8_t *src)
++{
++	uint64_t sector = lba * (vb.secsize / VIRTBLK_SECTOR);
++	uint32_t bytes = count * vb.secsize;
++	uint8_t *bounce = (uint8_t *)(vb.dma + 0x5000);
++	uint16_t head;
++	int error;
++
++	error = vb_alloc_desc(vb.dma_pa + 0x5000, bytes, sector, true, &head);
++	if (error) {
++		return ENOMEM;
++	}
++
++	if (src != bounce) {
++		memcpy(bounce, src, bytes);
++	}
++	vb_dma_sync(0x3000 + head * 512, sizeof(struct virtio_blk_req));
++	vb_dma_sync(0x5000, bytes);
++
++	error = vb_submit(head);
++	vb.next_desc = 0;  /* free the chain, even on error */
++	return error;
++}
++
 +static int
 +vb_find_partition(const char *want)
 +{
@@ -497,7 +524,7 @@
 +	if (!vb.ready) {
 +		return ENXIO;
 +	}
-+	return (flags & FWRITE) ? EROFS : 0;
++	return 0;
 +}
 +
 +static int
@@ -518,7 +545,42 @@
 +
 +	buf_setresid(bp, count);
 +	if (!(buf_flags(bp) & B_READ)) {
-+		error = EROFS;
++		uint8_t *bounce = (uint8_t *)(vb.dma + 0x5000);
++		if (off > part_bytes || count > part_bytes - off) {
++		error = EINVAL;
++		goto done;
++		}
++		if (count == 0) {
++		goto done;
++		}
++		if (buf_map(bp, &vaddr)) {
++		error = EIO;
++		goto done;
++		}
++		lck_mtx_lock(&sweet_virtio_blk_lock);
++		for (uint32_t done = 0; done < count;) {
++		uint64_t pos = off + done;
++		uint64_t lba = pos / vb.secsize;
++		uint32_t skip = (uint32_t)(pos % vb.secsize);
++		uint32_t want = MIN(count - done, 4096 - skip);
++		uint32_t blocks = (skip + want + vb.secsize - 1) / vb.secsize;
++		if (skip || (want % vb.secsize)) {
++	/* partial-sector range: read-modify-write */
++	error = vb_read_blocks(vb.first_block + lba, blocks);
++	if (error) {
++		break;
++	}
++		}
++		memcpy(bounce + skip, vaddr + done, want);
++		error = vb_write_blocks(vb.first_block + lba, blocks, bounce);
++		if (error) {
++	break;
++		}
++		done += want;
++		buf_setresid(bp, count - done);
++		}
++		lck_mtx_unlock(&sweet_virtio_blk_lock);
++		buf_unmap(bp);
 +		goto done;
 +	}
 +	if (off > part_bytes || count > part_bytes - off) {
@@ -578,12 +640,18 @@
 +		return 0;
 +	case DKIOCSETBLOCKSIZE: if (*f != vb.secsize) { return EINVAL; } return 0;
 +       case DKIOCISWRITABLE:
-+		*f = 0;
++		*f = 1;
 +		return 0;
 +	case DKIOCGETMAXBLOCKCOUNTREAD:
 +		*o = 4096 / vb.secsize;
 +		return 0;
 +	case DKIOCGETMAXSEGMENTCOUNTREAD:
++		*o = 1;
++		return 0;
++		case DKIOCGETMAXBLOCKCOUNTWRITE:
++		*o = 4096 / vb.secsize;
++		return 0;
++		case DKIOCGETMAXSEGMENTCOUNTWRITE:
 +		*o = 1;
 +		return 0;
 +	default:

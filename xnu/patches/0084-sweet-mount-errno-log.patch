@@ -1,0 +1,13 @@
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -967,6 +967,10 @@
+ 
+ 	error = mount_common(fstypename, pvp, vp, &nd.ni_cnd, uap->data, flags, 0,
+ 	    labelstr, ctx);
++	if (error) {
++		printf("SWEET mount: fstype %s on %s failed, error %d\n",
++		    fstypename, need_nameidone ? nd.ni_cnd.cn_pnbuf : "(none)", error);
++	}
+ 
+ out:
+ 

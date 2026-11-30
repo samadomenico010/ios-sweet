@@ -1,0 +1,12 @@
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1666,6 +1666,9 @@
+ static bool
+ proc_should_trigger_panic(proc_t p, int rv)
+ {
++	if (p != initproc) {	/* SWEET: early jobs log, don't panic */
++		return false;
++	}
+ 	if (p == initproc || (p->p_crash_behavior & POSIX_SPAWN_PANIC_ON_EXIT) != 0) {
+ 		/* Always panic for launchd or equivalents */
+ 		return true;
