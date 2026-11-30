@@ -37,7 +37,7 @@
  //
 --- /dev/null
 +++ b/bsd/dev/sweet_virtio_blk.c
-@@ -0,0 +1,689 @@
+@@ -0,0 +1,690 @@
 +/*
 + * SWEET virtio-blk root device (read-only).
 + *
@@ -576,7 +576,8 @@
 +	case DKIOCGETBLOCKCOUNT:
 +		*o = vb.nblocks * vb.secsize / vb.secsize;
 +		return 0;
-+	case DKIOCISWRITABLE:
++	case DKIOCSETBLOCKSIZE: if (*f != vb.secsize) { return EINVAL; } return 0;
++       case DKIOCISWRITABLE:
 +		*f = 0;
 +		return 0;
 +	case DKIOCGETMAXBLOCKCOUNTREAD:
