@@ -348,12 +348,12 @@
 +	/* Descriptor 1: data (write-only for device on read) */
 +	desc[data_desc].addr = data_addr;
 +	desc[data_desc].len = data_len;
-+	desc[data_desc].flags = VRING_DESC_F_NEXT | VRING_DESC_F_WRITE;
++	desc[data_desc].flags = VRING_DESC_F_NEXT | VRING_DESC_F_WRITE; desc[data_desc].next = status_desc;
 +
 +	/* Descriptor 2: status (write-only for device) */
 +	desc[status_desc].addr = vb.dma_pa + 0x4000 + head * 4;
 +	desc[status_desc].len = 1;
-+	desc[status_desc].flags = VRING_DESC_F_WRITE;
++	desc[status_desc].flags = VRING_DESC_F_WRITE; *(volatile uint8_t *)(vb.dma + 0x4000 + head * 4) = 0xff;
 +
 +	if (head_out) {
 +		*head_out = head;
