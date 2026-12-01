@@ -1,0 +1,29 @@
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -820,6 +820,16 @@
+ 
+ 	if (SecureDTFindEntry("name", "sweet-fbcon", &entry) != kSuccess ||
+ 	    SecureDTGetProperty(entry, "reg", (void const **)&reg, &size) != kSuccess || size < 16) {
++		/* Fallback for environments without a sweet-fbcon ADT node (e.g. Stela). */
++		fbcon_width = 1080;
++		fbcon_height = 2400;
++		fbcon_stride = 4320;
++		sweet_early_mark(17, "fbcon config read (fallback); mapping");
++		fbcon_base = (volatile uint32_t *)(uintptr_t)0x9c000000ULL;
++		sweet_early_mark(18, "fbcon mapping returned (fallback)");
++		if (fbcon_base != NULL) {
++			register_serial_functions(&sweet_fbcon_serial_functions);
++		}
+ 		return;
+ 	}
+ 	if (SecureDTGetProperty(entry, "width", (void const **)&val, &size) == kSuccess) {
+
+@@ -838,7 +848,7 @@
+ 	if (!fbcon_width || !fbcon_height || fbcon_stride < fbcon_width * 4) {
+ 		return;
+ 	}
+-	fbcon_base = (volatile uint32_t *)ml_io_map_wcomb(reg[0], reg[1]);
++	fbcon_base = (volatile uint32_t *)(uintptr_t)reg[0];
+ 	if (fbcon_base != NULL) {
+ 		register_serial_functions(&sweet_fbcon_serial_functions);
+ 	}
