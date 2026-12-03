@@ -1,5 +1,55 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
+## >>> STELA TRACK 2026-12-03 (native boot on the PC) — ACTIVE <<<
+
+Goal: boot iOS 16 (xnu-8796) natively through Stela (UEFI arm64e->x86-64
+translator with an Apple M2 model), not in QEMU. Full history is in the
+`HANDOVER-stela-ios-sweet*.md` files in ~/Scaricati (1..16); this section is
+the current handoff.
+
+### Milestone reached 2026-12-03: RAM-disk userland boots under Stela
+- Kernel `xnu/out/kernel.development.sweet` (UUID `EE5A48B3-7914-3265-8710-6F112821A02F`,
+  CI branch `ci-intel` @ `8f289a2`), flat image `payload/flat.bin` (`rd=md0`,
+  so the Phase-0a mock `sweet-init`, not the real IPSW userland).
+- Stela branch `ios-sweet-bringup` (all bring-up fixes committed, incl. TGE start state).
+- Cmdline in `payload/build-payload.sh` (now committed):
+  `debug=0xc serial=3 cpus=1 -enable_kprintf_spam -noprogress wdt=-1 wdt_test=no_user_checkin dtrace_kernel_symbol_mode=0 rd=md0`
+  - `keepsyms=1` was dropped (H16 §4.1): **not sufficient by itself**, because
+    `sdt_load_machsect()` runs in both the lazy and full DTrace paths.
+  - `dtrace_kernel_symbol_mode=0` (`DTRACE_KERNEL_SYMBOLS_NEVER`) is the real fix:
+    `dtrace_module_loaded()` returns at `dtrace.c:16827` before `sdt_load_machsect()`,
+    removing the multi-minute stall in DTrace module registration (H16).
+- Result (runs `~/stela-test/me-152833-nodtrace2`, `...-fbbottom`, `...-fbcon44`):
+  kernel boots past CPU start / platform expert / framebuffer / AMFI / Sandbox /
+  HFS / mbuf / DLIL / Skywalk / kminit / IOKitBSDInit / DTrace / `BSD root: md0`
+  to `load_init_program: attempting to load /sbin/launchd`; no panic, no
+  UNMODELED. Framebuffer decode shows **`SWEET init: still alive`** — the mock
+  userland heartbeat (QEMU parity, Phase 0a under Stela).
+
+### Framebuffer readback under Stela (new route, works)
+- `--dump 0xfffffe0002...` reads the `early_fb` alias (VA=PA block at
+  `SWEET_EARLY_FB_VA = 0xfffffe0002000000`); VA `0x9c000000` itself is unmapped.
+- The **main console base is `_fbcon_base = 0xfffffe000a000000`** (dump the symbol
+  at `0xfffffe0008074000`); cursor `_fbcon_row` at `0xfffffe0008073ff8`,
+  cols/rows at `0xfffffe0008073fec`/`...3ff4`, stride at `0xfffffe0008074008`.
+  Dump `<fbcon_base + row*0x21c00>` (page-aligned, <=0x80000 bytes per run).
+- Decode with `tools/qemu-sweet.py:decode_screen()` + `_iso_font` from the payload
+  (1080x2400, BGRA, stride 4320, 2x font: 32 px per text row).
+- Budget ≤18 M blocks and `--timeout 120`: a run ending on `--timeout` gives no
+  report; a 0x80000 dump fits in the ~4 s of dump time before the cap.
+
+### Next: real iOS userland under Stela
+1. Storage: `flat.bin` uses `rd=md0`. Need a virtio-blk DMA "master" next to
+   `storage_masters` in `stela-soc/machine.rs` (MMIO front end at 0x0a003e00
+   latching QUEUE_NOTIFY, master walks the vring via a Port, file backend behind
+   a trait); driver polls, so no interrupt line. Then `rd=virtblk0` +
+   `ios16-gpt.img`. Bare metal still needs a native storage path (no virtio-mmio).
+2. Cmdline for the real IPSW launchd: `unentitled_ios_sim_launch=1
+   launchd_unsecure_cache=1 ignition_level=1 wdt=-1 rd=virtblk0` (from H8/H11).
+3. GUI/observability: framebuffer decode route above; then unlock/input.
+4. Housekeeping pending: record `ci-intel` CI run id; commit `payload/`,
+   `tools/mkgptwrap.py`, `tools/fblive.py`; `tools/fix0082.py` is broken.
+
 ## >>> QEMU SESSION 2026-11-06 (opencode, ~/Projects/qemu-ios) <<<
 
 Sandboxed QEMU bring-up of iOS 16 (XNU xnu-8796 + iPhone10,3 16.7.16 20H392 userland)
