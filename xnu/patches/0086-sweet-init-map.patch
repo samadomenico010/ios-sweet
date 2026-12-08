@@ -11,7 +11,7 @@
 +	 */
 +	vm_map_t sweet_saved_map = NULL;
 +	if (initproc != PROC_NULL && initproc != p) {
-+		map = proc_task(initproc)->map;
++		map = get_task_map(proc_task(initproc));
 +		sweet_saved_map = vm_map_switch(map);
 +		map_page_size = vm_map_page_size(map);
 +		p = initproc;
