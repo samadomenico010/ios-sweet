@@ -1,0 +1,37 @@
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1069,13 +1069,33 @@
+ 	machine_timeout_bsd_init();
+ #endif /* DEVELOPMENT || DEBUG */
+ 
++	/* SWEET (Stela): start PID 1 here rather than waiting for the first
++	 * user-mode AST, which a single-CPU translated guest may never take.
++	 */
++	bsdinit_task();
++
+ 	bsd_init_kprintf("done\n");
+ }
+ 
++/* SWEET (Stela): load PID 1 directly at the end of bsd_init().  On a
++ * single-CPU guest the init thread may never take a user-mode AST, which is
++ * the only path that normally reaches bsdinit_task().  The guard keeps the
++ * normal ast() path from starting init a second time.
++ */
++static int sweet_bsdinit_started = 0;
++
+ void
+ bsdinit_task(void)
+ {
+-	proc_t p = current_proc();
++	proc_t p;
++
++	if (sweet_bsdinit_started) {
++		return;
++	}
++	sweet_bsdinit_started = 1;
++	printf("SWEET: bsdinit_task starting directly\n");
++
++	p = current_proc();
+ 
+ 	process_name("init", p);
+ 
