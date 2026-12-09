@@ -1,0 +1,42 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6879,6 +6879,19 @@
+ 	mach_vm_offset_t scratch_addr = 0;
+ 	mach_vm_size_t map_page_size = vm_map_page_size(map);
+ 
++	/* SWEET (Stela): patch 0085 calls bsdinit_task() from bsd_init(), so the
++	 * current thread still belongs to kernproc.  Use initproc's task map and
++	 * exec target as the normal AST path does; otherwise the scratch copyout
++	 * and execve() see a kernel map and fail with EFAULT.
++	 */
++	vm_map_t sweet_saved_map = NULL;
++	if (initproc != PROC_NULL && initproc != p) {
++		map = get_task_map(proc_task(initproc));
++		sweet_saved_map = vm_map_switch(map);
++		map_page_size = vm_map_page_size(map);
++		p = initproc;
++	}
++
+ 	(void) mach_vm_allocate_kernel(map, &scratch_addr, map_page_size, VM_FLAGS_ANYWHERE, VM_KERN_MEMORY_NONE);
+ #if CONFIG_MEMORYSTATUS
+ 	(void) memorystatus_init_at_boot_snapshot();
+@@ -6896,6 +6909,9 @@
+ 			printf("load_init_program: attempting to load /sbin/launchd\n");
+ 			error = load_init_program_at_path(p, (user_addr_t)scratch_addr, "/sbin/launchd");
+ 			if (!error) {
++				if (sweet_saved_map != NULL) {
++					vm_map_switch(sweet_saved_map);
++				}
+ 				return;
+ 			}
+ 
+@@ -6920,6 +6936,9 @@
+ 		printf("load_init_program: attempting to load %s\n", init_programs[i]);
+ 		error = load_init_program_at_path(p, (user_addr_t)scratch_addr, init_programs[i]);
+ 		if (!error) {
++			if (sweet_saved_map != NULL) {
++				vm_map_switch(sweet_saved_map);
++			}
+ 			return;
+ 		} else if (error != ENOENT) {
+ 			printf("load_init_program: failed loading %s: errno %d\n", init_programs[i], error);

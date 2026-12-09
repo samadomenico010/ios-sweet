@@ -1,26 +1,23 @@
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
-@@ -1072,10 +1072,36 @@
+@@ -1069,13 +1069,33 @@
+ 	machine_timeout_bsd_init();
+ #endif /* DEVELOPMENT || DEBUG */
+ 
++	/* SWEET (Stela): start PID 1 here rather than waiting for the first
++	 * user-mode AST, which a single-CPU translated guest may never take.
++	 */
++	bsdinit_task();
++
  	bsd_init_kprintf("done\n");
  }
  
-+/* SWEET (Stela): a single-CPU translated guest never takes the init thread's
-+ * first user-mode AST, which is the only normal path to bsdinit_task().  Run
-+ * it as the first continuation of a thread in initproc's task instead: that
-+ * gives load_init_program()/execve() initproc's task and VM map.
++/* SWEET (Stela): load PID 1 directly at the end of bsd_init().  On a
++ * single-CPU guest the init thread may never take a user-mode AST, which is
++ * the only path that normally reaches bsdinit_task().  The guard keeps the
++ * normal ast() path from starting init a second time.
 + */
 +static int sweet_bsdinit_started = 0;
-+
-+/* The CI-generated headers do not expose thread_start() to this file. */
-+extern void thread_start(thread_t thread);
-+
-+static void
-+sweet_init_continue(void *param, wait_result_t wr)
-+{
-+	bsdinit_task();
-+	thread_exception_return();
-+	__builtin_unreachable();
-+}
 +
  void
  bsdinit_task(void)
@@ -38,29 +35,3 @@
  
  	process_name("init", p);
  
-@@ -1166,6 +1192,7 @@
- bsd_utaskbootstrap(void)
- {
- 	thread_t thread;
-+	thread_t sweet_init_thread = THREAD_NULL;
- 	struct uthread *ut;
- 
- 	/*
-@@ -1195,6 +1222,17 @@
- 	ut->uu_sigmask = 0;
- 	act_set_astbsd(thread);
- 
-+	/* SWEET (Stela): run init on a thread of initproc's task, not on bsd_init's
-+	 * kernproc thread, so current_task()/current_map() are initproc's during
-+	 * execve() and the VM-guard AST does not assert task != kernel_task.
-+	 */
-+	if (thread_create_with_continuation(get_threadtask(thread),
-+	    &sweet_init_thread, sweet_init_continue) == KERN_SUCCESS) {
-+		thread_start(sweet_init_thread);
-+	} else {
-+		panic("SWEET: init thread creation failed");
-+	}
-+
- 	ipc_task_enable(get_threadtask(thread));
- 
- 	task_clear_return_wait(get_threadtask(thread), TCRW_CLEAR_ALL_WAIT);

@@ -16,7 +16,7 @@ python3 tools/mkadt.py shim/out/q.adt --qemu --highmem
 # pack kernel + ADT + ramdisk + boot-args
 python3 tools/mkpayload.py xnu/out/kernel.development.sweet shim/out/q.adt $OUT/payload.bin \
   --ramdisk $OUT/sweet-init \
-  --cmdline 'debug=0xc serial=3 cpus=1 -enable_kprintf_spam -noprogress wdt=-1 wdt_test=no_user_checkin dtrace_kernel_symbol_mode=0 rd=virtblk0'
+  --cmdline 'debug=0xc serial=3 cpus=1 -enable_kprintf_spam -noprogress wdt=-1 wdt_test=no_user_checkin dtrace_kernel_symbol_mode=0 unentitled_ios_sim_launch=1 launchd_unsecure_cache=1 ignition_level=1 rd=virtblk0'
 
 sha256sum $OUT/payload.bin | tee $OUT/payload.bin.sha256
 ls -l $OUT
