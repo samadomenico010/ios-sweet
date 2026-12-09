@@ -1,6 +1,6 @@
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
-@@ -1072,10 +1072,33 @@
+@@ -1072,10 +1072,36 @@
  	bsd_init_kprintf("done\n");
  }
  
@@ -10,6 +10,9 @@
 + * gives load_init_program()/execve() initproc's task and VM map.
 + */
 +static int sweet_bsdinit_started = 0;
++
++/* The CI-generated headers do not expose thread_start() to this file. */
++extern void thread_start(thread_t thread);
 +
 +static void
 +sweet_init_continue(void *param, wait_result_t wr)
@@ -35,7 +38,7 @@
  
  	process_name("init", p);
  
-@@ -1166,6 +1189,7 @@
+@@ -1166,6 +1192,7 @@
  bsd_utaskbootstrap(void)
  {
  	thread_t thread;
@@ -43,7 +46,7 @@
  	struct uthread *ut;
  
  	/*
-@@ -1195,6 +1219,17 @@
+@@ -1195,6 +1222,17 @@
  	ut->uu_sigmask = 0;
  	act_set_astbsd(thread);
  
