@@ -1,0 +1,10 @@
+--- a/bsd/kern/mach_loader.c
++++ b/bsd/kern/mach_loader.c
+@@ -3101,6 +3101,7 @@
+ 
+ 	ret = get_macho_vnode(name, cputype, header,
+ 	    &file_offset, &macho_size, macho_data, &vp, imgp);
++	printf("SWEET dylinker: %s -> load_return %d\n", name, ret);
+ 	if (ret) {
+ 		goto novp_out;
+ 	}
