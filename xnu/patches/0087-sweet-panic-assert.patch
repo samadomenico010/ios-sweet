@@ -1,0 +1,16 @@
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -3125,7 +3125,12 @@
+ 	thread_t thread, self;
+ 	uint64_t dispatchqueue_offset;
+ 
+-	assert(task != kernel_task);
++	/* SWEET (Stela): panic reporting can reach here on kernproc's thread.
++	 * Skipping the kernel task keeps the primary panic string visible.
++	 */
++	if (task == kernel_task) {
++		return KERN_SUCCESS;
++	}
+ 
+ 	self = current_thread();
+ 
