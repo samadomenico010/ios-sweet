@@ -6,8 +6,8 @@
  
 +/* SWEET (Stela): a single-CPU translated guest never takes the init thread's
 + * first user-mode AST, which is the only normal path to bsdinit_task().  Run
-+ * it as the cloned init thread's first continuation instead: that thread has
-+ * initproc's task and VM map, which load_init_program()/execve() require.
++ * it as the first continuation of a thread in initproc's task instead: that
++ * gives load_init_program()/execve() initproc's task and VM map.
 + */
 +static int sweet_bsdinit_started = 0;
 +
@@ -35,15 +35,28 @@
  
  	process_name("init", p);
  
-@@ -1195,6 +1218,12 @@
+@@ -1166,6 +1189,7 @@
+ bsd_utaskbootstrap(void)
+ {
+ 	thread_t thread;
++	thread_t sweet_init_thread = THREAD_NULL;
+ 	struct uthread *ut;
+ 
+ 	/*
+@@ -1195,6 +1219,17 @@
  	ut->uu_sigmask = 0;
  	act_set_astbsd(thread);
  
-+	/* SWEET (Stela): start init from this thread, not from bsd_init(), so
-+	 * current_task()/current_map() are initproc's during execve().
++	/* SWEET (Stela): run init on a thread of initproc's task, not on bsd_init's
++	 * kernproc thread, so current_task()/current_map() are initproc's during
++	 * execve() and the VM-guard AST does not assert task != kernel_task.
 +	 */
-+	thread->continuation = sweet_init_continue;
-+	thread->parameter = NULL;
++	if (thread_create_with_continuation(get_threadtask(thread),
++	    &sweet_init_thread, sweet_init_continue) == KERN_SUCCESS) {
++		thread_start(sweet_init_thread);
++	} else {
++		panic("SWEET: init thread creation failed");
++	}
 +
  	ipc_task_enable(get_threadtask(thread));
  
