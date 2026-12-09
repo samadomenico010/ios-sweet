@@ -1,6 +1,19 @@
 --- a/osfmk/kern/task.c
 +++ b/osfmk/kern/task.c
-@@ -3125,7 +3125,12 @@
+@@ -2837,7 +2837,11 @@
+ 	boolean_t                       interrupt_save;
+ 	int                             pid = 0;
+ 
+-	assert(task != kernel_task);
++	/* SWEET (Stela): panic handling on kernproc's thread can reach here
++	 * with kernel_task; skip termination instead of asserting. */
++	if (task == kernel_task) {
++		return KERN_FAILURE;
++	}
+ 
+ 	self = current_thread();
+ 	self_task = current_task();
+@@ -3125,7 +3129,12 @@
  	thread_t thread, self;
  	uint64_t dispatchqueue_offset;
  
@@ -14,7 +27,7 @@
  
  	self = current_thread();
  
-@@ -3214,8 +3219,14 @@
+@@ -3214,8 +3223,14 @@
  task_complete_halt(task_t task)
  {
  	task_lock(task);
