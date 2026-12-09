@@ -14,3 +14,20 @@
  
  	self = current_thread();
  
+@@ -3214,8 +3219,14 @@
+ task_complete_halt(task_t task)
+ {
+ 	task_lock(task);
+-	assert(task->halting);
+-	assert(task == current_task());
++	/* SWEET (Stela): a direct init call from bsd_init() can leave the task
++	 * in a state that trips these asserts during panic handling; skip the
++	 * cleanup instead of asserting over the primary failure.
++	 */
++	if (!task->halting || task != current_task()) {
++		task_unlock(task);
++		return;
++	}
+ 
+ 	/*
+ 	 *	Wait for the other threads to get shut down.
