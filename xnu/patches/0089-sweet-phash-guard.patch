@@ -1,0 +1,16 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -4808,7 +4808,12 @@
+ 		p_reparentallchildren(old_proc, new_proc);
+ 
+ 		/* Switch proc in pid hash */
+-		phash_replace_locked(old_proc, new_proc);
++		/* SWEET (Stela): init is exec'd from bsd_init() on kernproc's thread,
++		 * so old_proc can be kernproc (pid 0), which is not in the pid hash;
++		 * replacing it walks off the bucket chain and faults. */
++		if (old_proc != kernproc) {
++			phash_replace_locked(old_proc, new_proc);
++		}
+ 
+ 		/* Transfer the shadow flag to old proc */
+ 		os_atomic_andnot(&new_proc->p_refcount, P_REF_SHADOW, relaxed);
